@@ -57,7 +57,7 @@ Enable-DpiAwareness
 $script:Ticker    = 'PDD'
 $script:StockName   = '拼多多'
 $script:FetchScript = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Definition) 'PDD-Fetch.ps1'
-$script:FetchTimeoutMs = 15000   # 常驻子进程下单轮最坏 ~12s(3 源 x 4s)
+$script:FetchTimeoutMs = 20000   # 三源单请求超时 6000+5000+5000=16s, 再留 4s 余量 (原先 15s 会在第 3 源回来前误杀)
 $script:DefaultSources = @('tencent', 'eastmoney', 'sina')
 
 function Get-MarketKind([string]$code) {
@@ -82,6 +82,8 @@ function Get-QuotePageUrl {
     $c = $raw -replace '^(SH|SZ|BJ|HK|US)', ''
     if ($kind -eq 'ASH') {
         $ex = Get-AShareExchange $c
+        # 北交所页面路径是 /bj/<code>.html (bj920047.html 实测 404)
+        if ($ex -eq 'bj') { return "https://quote.eastmoney.com/bj/$c.html" }
         return "https://quote.eastmoney.com/$ex$c.html"
     }
     if ($kind -eq 'HK') { return "https://quote.eastmoney.com/hk/$c.html" }
@@ -106,6 +108,21 @@ function Get-StockPresets {
         '03690' = '美团(港股)'; '09618' = '京东集团(港股)'
     }
 }
+function Get-TickerKey([string]$code) {
+    # 归一化: 去市场前缀/点, 4位港股补零
+    $k = ([string]$code).Trim().ToUpperInvariant()
+    $k = $k -replace '^(SH|SZ|BJ|HK|US)', ''
+    $k = $k -replace '^\.', ''
+    if ($k -match '^[0-9]{1,4}$') { $k = $k.PadLeft(5, '0') }
+    return $k
+}
+function Test-QuoteMatchesTicker($q) {
+    try {
+        $a = Get-TickerKey ([string]$q.Code)
+        $b = Get-TickerKey ([string]$script:Ticker)
+        return ($a -and $b -and $a -eq $b)
+    } catch { return $false }
+}
 function Set-Stock([string]$code, [string]$name) {
     $code = ([string]$code).Trim().ToUpperInvariant()
     if ($code -notmatch '^[A-Za-z0-9.\-]{1,12}$') { return }
@@ -120,6 +137,8 @@ function Set-Stock([string]$code, [string]$name) {
     Save-Cfg
     if ($script:TmrRefresh) { $script:TmrRefresh.Interval = (Get-EffectiveRefreshSec) * 1000 }
     $script:PaintRev++
+    $script:QuoteAt = [datetime]::MinValue
+    if ($script:Fetching) { Cancel-PendingFetch }
     if ($script:DemoOn) { $script:Quote = Get-DemoQuote } else { Start-Fetch }
     Show-Toast ('已切换: ' + $code + ' ' + $name)
 }
@@ -226,8 +245,21 @@ $script:ConfigDir = Get-ConfigDir
 $script:CfgPath = Join-Path $script:ConfigDir 'config.json'
 $script:LastPath = Join-Path $script:ConfigDir 'lastQuote.json'
 
+function Write-TextFileAtomic([string]$path, [string]$text) {
+    # 写临时文件 -> Replace/Move 原子替换, 崩溃不会留下半截 JSON
+    try {
+        $tmp = $path + '.tmp'
+        [System.IO.File]::WriteAllText($tmp, $text, (New-Object System.Text.UTF8Encoding($true)))
+        try {
+            if ([System.IO.File]::Exists($path)) { [System.IO.File]::Replace($tmp, $path, $null) }
+            else { [System.IO.File]::Move($tmp, $path) }
+        } catch {
+            try { [System.IO.File]::Copy($tmp, $path, $true); [System.IO.File]::Delete($tmp) } catch {}
+        }
+    } catch {}
+}
 function Save-Cfg {
-    try { $script:Cfg | ConvertTo-Json -Depth 5 | Set-Content -Path $script:CfgPath -Encoding UTF8 } catch {}
+    try { Write-TextFileAtomic $script:CfgPath ($script:Cfg | ConvertTo-Json -Depth 5) } catch {}
 }
 function Load-Cfg {
     try {
@@ -237,6 +269,21 @@ function Load-Cfg {
             foreach ($prop in $j.PSObject.Properties) {
                 if ($script:Cfg.Contains($prop.Name)) { $script:Cfg[$prop.Name] = $prop.Value }
             }
+            # 数值夹取: 手改坏的配置不应让 TrackBar 赋值抛异常(点设置没反应)或透明度失控
+            $numO = 0.9
+            try { $numO = [double]$script:Cfg.Opacity } catch {}
+            if ([double]::IsNaN($numO) -or [double]::IsInfinity($numO)) { $numO = 0.9 }
+            $script:Cfg.Opacity = [math]::Round([math]::Min(1.0, [math]::Max(0.2, $numO)), 2)
+            $numH = 0.05
+            try { $numH = [double]$script:Cfg.HiddenOp } catch {}
+            if ([double]::IsNaN($numH) -or [double]::IsInfinity($numH)) { $numH = 0.05 }
+            $script:Cfg.HiddenOp = [math]::Round([math]::Min(0.30, [math]::Max(0.04, $numH)), 2)
+            $rs = 6
+            try { $rs = [int]$script:Cfg.RefreshSec } catch { $rs = 6 }
+            if ($rs -lt 3 -or $rs -gt 60) { $rs = 6 }
+            $script:Cfg.RefreshSec = $rs
+            try { [void][int]$script:Cfg.X } catch { $script:Cfg.X = -1 }
+            try { [void][int]$script:Cfg.Y } catch { $script:Cfg.Y = -1 }
         }
     } catch {}
 }
@@ -262,7 +309,11 @@ function Save-LastQuote($q) {
         $moved = (-not $prev) -or ([math]::Abs([double]$q.Pct - [double]$prev.Pct) -ge 0.1)
         $due = (-not $script:LastSavedAt) -or $script:LastSavedAt -eq [datetime]::MinValue -or ((Get-Date) - $script:LastSavedAt).TotalSeconds -ge 120
         if ($codeChanged -or $moved -or $due) {
-            $q | ConvertTo-Json -Depth 4 | Set-Content -Path $script:LastPath -Encoding UTF8
+            # 记录保存时刻(供下次启动显示「N 分钟前」), 并原子写盘
+            $saveObj = $q | Select-Object *
+            $saveObj | Add-Member -NotePropertyName SavedAt -NotePropertyValue ((Get-Date).ToString('o')) -Force
+            $json = $saveObj | ConvertTo-Json -Depth 4
+            Write-TextFileAtomic $script:LastPath $json
             $script:LastSavedQuote = $q
             $script:LastSavedAt = Get-Date
         }
@@ -304,7 +355,10 @@ function Get-ObservedDate([datetime]$d) {
 function Test-NyseHoliday([datetime]$d) {
     $d = $d.Date; $y = $d.Year
     $list = New-Object System.Collections.Generic.List[datetime]
-    $list.Add((Get-Date -Year $y -Month 1 -Day 1).Date)
+    $newYear = (Get-Date -Year $y -Month 1 -Day 1).Date
+    $list.Add($newYear)
+    # NYSE: 元旦逢周日在周一(1/2)补休; 逢周六不提前到 12/31
+    if ($newYear.DayOfWeek -eq [DayOfWeek]::Sunday) { $list.Add($newYear.AddDays(1)) }
     $list.Add((Get-NthWeekday (Get-Date -Year $y -Month 1 -Day 1) 3 ([DayOfWeek]::Monday)))
     $list.Add((Get-NthWeekday (Get-Date -Year $y -Month 2 -Day 1) 3 ([DayOfWeek]::Monday)))
     $list.Add((Get-EasterSunday $y).AddDays(-2))
@@ -324,19 +378,33 @@ function Get-MarketHolidayTable {
     # 每年需更新; 也可在 config 目录放 holidays.json 覆盖, 格式: {"ASH":["2026-01-01"],"HK":["2026-01-01"]}
     $t = @{
         'ASH' = @(
+            # 2026: 国办发明电〔2025〕7号
             '2026-01-01','2026-01-02',
             '2026-02-16','2026-02-17','2026-02-18','2026-02-19','2026-02-20','2026-02-23',
             '2026-04-06',
             '2026-05-01','2026-05-04','2026-05-05',
             '2026-06-19',
             '2026-09-25',
-            '2026-10-01','2026-10-02','2026-10-05','2026-10-06','2026-10-07'
+            '2026-10-01','2026-10-02','2026-10-05','2026-10-06','2026-10-07',
+            # 2027: 国办发明电〔2026〕10号 (仅列工作日; 调休上班日均为周末, 交易所不开市)
+            '2027-01-01',
+            '2027-02-05','2027-02-08','2027-02-09','2027-02-10','2027-02-11','2027-02-12',
+            '2027-04-05',
+            '2027-05-03','2027-05-04','2027-05-05',
+            '2027-06-09',
+            '2027-09-15',
+            '2027-10-01','2027-10-04','2027-10-05','2027-10-06','2027-10-07'
         )
         'HK' = @(
+            # 2026: GovHK General holidays for 2026 (周末除外)
             '2026-01-01','2026-02-17','2026-02-18','2026-02-19',
             '2026-04-03','2026-04-06','2026-04-07',
             '2026-05-01','2026-05-25','2026-06-19','2026-07-01',
-            '2026-10-01','2026-10-19','2026-12-25'
+            '2026-10-01','2026-10-19','2026-12-25',
+            # 2027: GovHK General holidays for 2027 (仅列工作日)
+            '2027-01-01','2027-02-08','2027-02-09','2027-03-26','2027-03-29',
+            '2027-04-05','2027-05-13','2027-06-09','2027-07-01','2027-09-16',
+            '2027-10-01','2027-10-08','2027-12-27'
         )
     }
     try {
@@ -345,7 +413,11 @@ function Get-MarketHolidayTable {
             $j = Get-Content $json -Raw -Encoding UTF8 | ConvertFrom-Json
             foreach ($k in @('ASH', 'HK')) {
                 $p = $j.PSObject.Properties[$k]
-                if ($p -and @($p.Value).Count -gt 0) { $t[$k] = @($p.Value) }
+                if ($p -and @($p.Value).Count -gt 0) {
+                    # 与内置表合并(不再整表替换): 只写新年份也能保留已有年份
+                    $merged = @($t[$k]) + @($p.Value)
+                    $t[$k] = @($merged | Sort-Object -Unique)
+                }
             }
         }
     } catch {}
@@ -379,6 +451,25 @@ function Get-NextMarketHoliday([string]$kind) {
     } catch {}
     return ''
 }
+function Get-EarlyClose([string]$kind, [datetime]$lt) {
+    # 返回提前收盘时刻(分钟数), 0=正常。仅覆盖有据可查的规则:
+    #   US : 感恩节次日 / 平安夜(工作日) / 7月3日(工作日) -> 13:00 ET (NYSE 2026-11-27、2026-12-24、2027-11-26 等)
+    #   HK : 平安夜 / 除夕 / 农历新年前夕 -> 12:00 收市(半日市, HKEX)
+    $m = $lt.Month; $d = $lt.Day
+    if ($kind -eq 'US') {
+        $tg = (Get-NthWeekday (Get-Date -Year $lt.Year -Month 11 -Day 1) 4 ([DayOfWeek]::Thursday)).Date
+        if ($lt.Date -eq $tg.AddDays(1)) { return 780 }
+        if ($m -eq 12 -and $d -eq 24) { return 780 }
+        if ($m -eq 7 -and $d -eq 3) { return 780 }
+        return 0
+    }
+    if ($kind -eq 'HK') {
+        $half = @{ '2026-02-16' = 1; '2026-12-24' = 1; '2026-12-31' = 1; '2027-02-05' = 1; '2027-12-24' = 1; '2027-12-31' = 1 }
+        if ($half.ContainsKey($lt.ToString('yyyy-MM-dd'))) { return 720 }
+        return 0
+    }
+    return 0
+}
 function Get-TradingSession([string]$kind) {
     # 结果缓存 20 秒: 绘制时每帧要调用两次, 原先每次都重建假日表
     $now = Get-Date
@@ -402,20 +493,27 @@ function Get-TradingSession([string]$kind) {
         $script:SesCache = $res; $script:SesKind = $kind; $script:SesCacheAt = $now
         return $res
     }
+    $earlyMin = Get-EarlyClose $kind $lt
     if ($kind -eq 'US') {
+        $regEnd = 960
+        if ($earlyMin -gt 0) { $regEnd = $earlyMin }
         if ($res.Minutes -ge 240 -and $res.Minutes -lt 570)  { $res.Key = 'PRE' }
-        elseif ($res.Minutes -ge 570 -and $res.Minutes -lt 960)  { $res.Key = 'REGULAR' }
-        elseif ($res.Minutes -ge 960 -and $res.Minutes -lt 1200) { $res.Key = 'AFTER' }
+        elseif ($res.Minutes -ge 570 -and $res.Minutes -lt $regEnd)  { $res.Key = 'REGULAR' }
+        elseif ($res.Minutes -ge $regEnd -and $res.Minutes -lt 1200) { $res.Key = 'AFTER' }
     } elseif ($kind -eq 'ASH') {
-        # 9:15-9:25 集合竞价 / 9:30-11:30 / 午休 / 13:00-15:00 (北京时间, 含 2026 法定节假日)
+        # 9:15-9:25 集合竞价 / 9:30-11:30 / 午休 / 13:00-15:00 (北京时间, 含 2026-2027 法定节假日)
         if ($res.Minutes -ge 555 -and $res.Minutes -lt 570) { $res.Key = 'PRE' }
         elseif (($res.Minutes -ge 570 -and $res.Minutes -lt 690) -or ($res.Minutes -ge 780 -and $res.Minutes -lt 900)) { $res.Key = 'REGULAR' }
         elseif ($res.Minutes -ge 690 -and $res.Minutes -lt 780) { $res.Key = 'BREAK' }
     } else {
-        # 港股 9:00-9:30 竞价 / 9:30-12:00 / 午休 / 13:00-16:00
+        # 港股 9:00-9:30 竞价 / 9:30-12:00 / 午休 / 13:00-16:00; 半日市 12:00 收市
         if ($res.Minutes -ge 540 -and $res.Minutes -lt 570) { $res.Key = 'PRE' }
-        elseif (($res.Minutes -ge 570 -and $res.Minutes -lt 720) -or ($res.Minutes -ge 780 -and $res.Minutes -lt 960)) { $res.Key = 'REGULAR' }
+        elseif ($res.Minutes -ge 570 -and $res.Minutes -lt 720) { $res.Key = 'REGULAR' }
+        elseif ($earlyMin -gt 0) {
+            if ($res.Minutes -ge $earlyMin -and $res.Minutes -lt 960) { $res.Key = 'AFTER' }
+        }
         elseif ($res.Minutes -ge 720 -and $res.Minutes -lt 780) { $res.Key = 'BREAK' }
+        elseif ($res.Minutes -ge 780 -and $res.Minutes -lt 960) { $res.Key = 'REGULAR' }
     }
     $res.Label = $labelMap[$res.Key]
     $script:SesCache = $res; $script:SesKind = $kind; $script:SesCacheAt = $now
@@ -479,6 +577,26 @@ function Stop-FetchHost {
     } catch {}
     try { if ($script:FetchHost) { $script:FetchHost.Dispose() } } catch {}
     $script:FetchHost = $null
+}
+
+function Cancel-PendingFetch {
+    # 切换标的时作废在途取数: 旧标的结果不能盖到新标的上 (同步 Kill, 不等 2 秒)
+    try { if ($script:TmrPoll) { $script:TmrPoll.Stop() } } catch {}
+    if ($script:FetchProc) {
+        try { if (-not $script:FetchProc.HasExited) { $script:FetchProc.Kill() } } catch {}
+        try { $script:FetchProc.Dispose() } catch {}
+        $script:FetchProc = $null
+    }
+    try { if ($script:FetchHost) { $script:FetchHost.Kill() } } catch {}
+    try { if ($script:FetchHostIn) { $script:FetchHostIn.Dispose() } } catch {}
+    $script:FetchHostIn = $null
+    try { if ($script:FetchHost) { $script:FetchHost.Dispose() } } catch {}
+    $script:FetchHost = $null
+    if ($script:FetchTmp) {
+        try { Remove-Item -LiteralPath $script:FetchTmp -Force -ErrorAction SilentlyContinue } catch {}
+    }
+    $script:FetchTmp = ''
+    $script:Fetching = $false
 }
 
 function Start-FetchHost {
@@ -581,13 +699,18 @@ function Try-Complete-Fetch {
                 Currency = [string]$d.Currency; Market = [string]$d.Market
                 Warn = [string]$d.Warn
             }
-            $script:Quote = $q
-            $script:QuoteAt = Get-Date
-            $script:LastGoodSrc = [string]$j.src
-            $sn = [string]$j.src
-            $script:SourceUsed = switch ($sn) { 'eastmoney' { '东财' } 'tencent' { '腾讯' } 'sina' { '新浪' } default { $sn } }
-            $script:FetchErr = ''
-            Save-LastQuote $q
+            if (Test-QuoteMatchesTicker $q) {
+                $script:Quote = $q
+                $script:QuoteAt = Get-Date
+                $script:LastGoodSrc = [string]$j.src
+                $sn = [string]$j.src
+                $script:SourceUsed = switch ($sn) { 'eastmoney' { '东财' } 'tencent' { '腾讯' } 'sina' { '新浪' } default { $sn } }
+                $script:FetchErr = ''
+                Save-LastQuote $q
+            } else {
+                # 迟到的其他标的结果: 丢弃, 不显示错股票
+                $script:FetchErr = ''
+            }
         } else {
             $script:FetchErr = if ($j.err) { [string]$j.err } else { '无数据' }
         }
@@ -698,7 +821,7 @@ function Draw-Card($g, [int]$w, [int]$h) {
     $sfH.Dispose()
 
     $st = Get-TradingSession (Get-MarketKind $script:Ticker)
-    $badge = if ($script:DemoOn) { '演示' } else { $st.Label }
+    $badge = if ($script:DemoOn) { '演示' } else { if ($st.Note -and $st.Key -ne 'CLOSED') { [string]$st.Label + '?' } else { [string]$st.Label } }
     $badgeCol = $script:BrBadge
     if ($st.Key -eq 'PRE' -or $st.Key -eq 'AFTER') {
         $badgeCol = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 226, 160, 58))
@@ -780,13 +903,17 @@ function Draw-Card($g, [int]$w, [int]$h) {
         $stTxt = $ses.Mkt + ' ' + $ses.Local.ToString('HH:mm') + '  ' + $ses.Label
         if ($q -and -not $script:Fetching -and $script:FetchErr) {
             $foot = $script:FetchErr; $footBrush = $script:BrWarn
-        } elseif (-not $q -and $ses.Note) {
-            $foot = $ses.Note
+        } elseif ($ses.Note) {
+            # 假期表未覆盖年份: 有行情时也必须提示(原先只在无行情时显示, 等于看不到)
+            $foot = $ses.Note; $footBrush = $script:BrWarn
         } elseif ($q) {
             $foot = "数据源 $($script:SourceUsed) · $stTxt"
             if ($script:QuoteAt -ne [datetime]::MinValue) {
                 $age = [int]((Get-Date) - $script:QuoteAt).TotalSeconds
-                if ($age -ge 60) { $foot += ' · ' + [string]([int]($age / 60)) + ' 分钟前' }
+                if ($age -ge 60) {
+                    $ageTxt = if ($age -ge 86400) { [string][int]($age / 86400) + ' 天前' } elseif ($age -ge 3600) { [string][int]($age / 3600) + ' 小时前' } else { [string][int]($age / 60) + ' 分钟前' }
+                    $foot += ' · ' + $ageTxt
+                }
             }
         } elseif ($script:Fetching) { $foot = "刷新中… · $stTxt" }
         else { $foot = $stTxt }
@@ -887,6 +1014,10 @@ function Build-Form {
     $form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::None
     $form.BackColor = [System.Drawing.Color]::FromArgb(255, 10, 12, 16)
     $form.ClientSize = New-Object System.Drawing.Size($W, $H)
+    # 初始透明度对齐配置: 否则默认 Opacity=0.9 时 FadeTarget 恰好也是 0.9, 淡入条件不成立,
+    # 窗口会停在 WinForms 默认的 1.0 (直到鼠标第一次移出再移回)
+    $form.Opacity = [double]$cfg.Opacity
+    $script:FadeTarget = [double]$cfg.Opacity
     Set-DoubleBuffered $form
     $form.Region = New-RoundedRegion $W $H $R
 
@@ -973,7 +1104,15 @@ function Build-Form {
     $itDemo.Checked = $script:DemoOn
     $itAuto.Checked = Test-Autostart
 
-    $menu.add_Opening({ $script:CtxOpen = $true })
+    $menu.add_Opening({
+        $script:CtxOpen = $true
+        # 设置对话框改过配置后, 菜单勾选状态跟着实际配置走
+        $itAutoHide.Checked = [bool]$script:Cfg.AutoHide
+        $itTop.Checked = [bool]$script:Cfg.TopMost
+        $itBody.Checked = ($script:Cfg.BodyStyle -eq 'text')
+        $itDemo.Checked = $script:DemoOn
+        $itAuto.Checked = Test-Autostart
+    })
     $menu.add_Closed({ $script:CtxOpen = $false })
     $form.ContextMenuStrip = $menu
 
@@ -992,6 +1131,8 @@ function Build-Form {
     $tmrHover.Interval = 400
     $tmrHover.add_Tick({
         try {
+            # Toast 过期必须由常驻的悬停定时器清掉: 淡入定时器动画结束即停, 不能只靠它
+            if ($script:ToastText -and (Get-Date) -gt $script:ToastUntil) { $script:ToastText = ''; $script:PaintRev++ }
             if ($script:IsDragging -or $script:CtxOpen) { return }
             $p = [System.Windows.Forms.Cursor]::Position
             $rect = $script:HoverRect
@@ -1054,6 +1195,14 @@ function Build-Form {
                 ((Get-Date) - $script:FetchStart).TotalMilliseconds -lt $script:FetchTimeoutMs) { return }
             if ($proc -and -not $proc.HasExited) { try { $proc.Kill() } catch {} }
             $done = Try-Complete-Fetch
+            if (-not $done -and $proc -and $proc.HasExited) {
+                # 一次性进程已退出却没写出结果: 立刻报错, 不再空等剩余超时
+                $ec = -1
+                try { $ec = $proc.ExitCode } catch {}
+                $script:FetchErr = '取数进程异常退出 (exit ' + $ec + ')'
+                $script:PaintRev++
+                $done = $true
+            }
             if (-not $done -and ((Get-Date) - $script:FetchStart).TotalMilliseconds -gt $script:FetchTimeoutMs) {
                 # 常驻进程卡死: 杀掉重建, 免得后续每轮都卡
                 $script:FetchErr = '取数超时'
@@ -1124,9 +1273,9 @@ function Show-SettingsDialog {
     if ($presets.Contains($curCode)) { $cmbStock.Text = $curCode + ' · ' + $presets[$curCode] } else { $cmbStock.Text = $curCode }
     $dlg.Controls.AddRange(@($lblS0, $cmbStock))
     $tipS = New-Object System.Windows.Forms.Label
-    $tipS.Text = '支持 A股 600519 / 港股 00700 / 美股 PDD, 可带 sh/sz/hk/us 前缀'
+    $tipS.Text = '6位=A股/北交所 · 4-5位=港股 · 字母=美股, 可加 sh/sz/bj/hk/us 前缀'
     $tipS.ForeColor = [System.Drawing.Color]::Gray
-    $tipS.Location = New-Object System.Drawing.Point(136, ($y + 20)); $tipS.AutoSize = $true
+    $tipS.Location = New-Object System.Drawing.Point(20, ($y + 22)); $tipS.AutoSize = $true
     $dlg.Controls.Add($tipS)
 
     $y += 52
@@ -1216,7 +1365,11 @@ function Show-SettingsDialog {
         $nm = ''
         if ($raw -match '·') { $parts = $raw -split '·'; $code = $parts[0].Trim().ToUpperInvariant(); $nm = $parts[1].Trim() }
         $m2 = [regex]::Match($code, '^(SH|SZ|BJ|HK|US)?[A-Z0-9][A-Z0-9.\-]{0,9}$')
-        if ($m2.Success) { $code = $m2.Value } else { $code = 'PDD' }
+        if ($m2.Success) { $code = $m2.Value }
+        else {
+            [System.Windows.Forms.MessageBox]::Show('股票代码格式不正确: "' + $raw + '"' + [Environment]::NewLine + '支持 A股 600519 / 北交所 920047 / 港股 00700 / 美股 PDD, 可带 sh/sz/bj/hk/us 前缀', '代码无效', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+            return
+        }
         if (-not $nm -or $nm -eq $code) { if ($presets.Contains($code)) { $nm = $presets[$code] } else { $nm = $code } }
         $cfg.Ticker = $code
         $cfg.StockName = $nm
@@ -1240,6 +1393,8 @@ function Show-SettingsDialog {
         Update-ThemeColors
         Save-Cfg
         $script:PaintRev++
+        $script:QuoteAt = [datetime]::MinValue
+        if ($script:Fetching) { Cancel-PendingFetch }
         if ($script:DemoOn) { $script:Quote = Get-DemoQuote } else { Start-Fetch }
         $form.Invalidate()
         $dlg.Close()
@@ -1317,6 +1472,16 @@ function Main {
             if ($cached) {
                 $script:Quote = $cached
                 $script:SourceUsed = '缓存'
+                # 恢复缓存时刻, 否则启动时 QuoteAt=MinValue, 「N 分钟前」永远不显示
+                $ts = [datetime]::MinValue
+                try {
+                    if ($cached.SavedAt) {
+                        $ts = [datetime]::Parse([string]$cached.SavedAt, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
+                        if ($ts.Kind -eq [System.DateTimeKind]::Utc) { $ts = $ts.ToLocalTime() }
+                    }
+                } catch {}
+                if ($ts -eq [datetime]::MinValue) { try { $ts = (Get-Item -LiteralPath $script:LastPath).LastWriteTime } catch {} }
+                if ($ts -ne [datetime]::MinValue) { $script:QuoteAt = $ts }
             }
         }
 
