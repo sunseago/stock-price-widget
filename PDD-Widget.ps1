@@ -1114,6 +1114,14 @@ function Build-Form {
     $itDemo    = New-Object System.Windows.Forms.ToolStripMenuItem('演示数据(不联网)')
     $itAuto    = New-Object System.Windows.Forms.ToolStripMenuItem('开机自启动')
     $itExit    = New-Object System.Windows.Forms.ToolStripMenuItem('退出')
+    # WinForms 事件代理是在 Build-Form 返回之后才回调脚本块的, 那时函数局部变量已经不可见
+    # (PS 5.1 闭包不跨委托); 右键菜单的 add_Click / add_Opening 必须用 $script: 引用,
+    # 否则一打开菜单就抛「在此对象上找不到属性 Checked」(v1.3.1 / v1.3.2 回归)。
+    $script:ItAutoHide = $itAutoHide
+    $script:ItTop      = $itTop
+    $script:ItBody     = $itBody
+    $script:ItDemo     = $itDemo
+    $script:ItAuto     = $itAuto
     $null = $menu.Items.Add($itRefresh); $null = $menu.Items.Add($itOpen)
     $null = $menu.Items.Add($itStock)
     $null = $menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
@@ -1126,19 +1134,19 @@ function Build-Form {
 
     $itRefresh.add_Click({ try { Start-Fetch } catch { Trace-Msg ('menu-refresh err: ' + $_.Exception.Message) } })
     $itOpen.add_Click({ try { Start-Process (Get-QuotePageUrl) } catch { Trace-Msg ('menu-open err: ' + $_.Exception.Message) } })
-    $itAutoHide.add_Click({ try { $itAutoHide.Checked = -not $itAutoHide.Checked; $script:Cfg.AutoHide = $itAutoHide.Checked; Save-Cfg } catch { Trace-Msg ('menu-autohide err: ' + $_.Exception.Message) } })
-    $itTop.add_Click({ try { $itTop.Checked = -not $itTop.Checked; $script:Cfg.TopMost = $itTop.Checked; $form.TopMost = $itTop.Checked; Save-Cfg } catch { Trace-Msg ('menu-top err: ' + $_.Exception.Message) } })
-    $itBody.add_Click({ try { $itBody.Checked = -not $itBody.Checked; $script:Cfg.BodyStyle = if ($itBody.Checked) { 'text' } else { 'glass' }; Save-Cfg; $form.Invalidate() } catch { Trace-Msg ('menu-body err: ' + $_.Exception.Message) } })
+    $itAutoHide.add_Click({ try { $script:ItAutoHide.Checked = -not $script:ItAutoHide.Checked; $script:Cfg.AutoHide = $script:ItAutoHide.Checked; Save-Cfg } catch { Trace-Msg ('menu-autohide err: ' + $_.Exception.Message) } })
+    $itTop.add_Click({ try { $script:ItTop.Checked = -not $script:ItTop.Checked; $script:Cfg.TopMost = $script:ItTop.Checked; $script:Form.TopMost = $script:ItTop.Checked; Save-Cfg } catch { Trace-Msg ('menu-top err: ' + $_.Exception.Message) } })
+    $itBody.add_Click({ try { $script:ItBody.Checked = -not $script:ItBody.Checked; $script:Cfg.BodyStyle = if ($script:ItBody.Checked) { 'text' } else { 'glass' }; Save-Cfg; $script:Form.Invalidate() } catch { Trace-Msg ('menu-body err: ' + $_.Exception.Message) } })
     $itDemo.add_Click({ try {
-        $itDemo.Checked = -not $itDemo.Checked
-        $script:DemoOn = $itDemo.Checked
-        if ($script:DemoOn) { $script:Quote = Get-DemoQuote; $script:SourceUsed = 'DEMO'; $script:FetchErr = ''; $form.Invalidate() } else { Start-Fetch }
+        $script:ItDemo.Checked = -not $script:ItDemo.Checked
+        $script:DemoOn = $script:ItDemo.Checked
+        if ($script:DemoOn) { $script:Quote = Get-DemoQuote; $script:SourceUsed = 'DEMO'; $script:FetchErr = ''; $script:Form.Invalidate() } else { Start-Fetch }
     } catch { Trace-Msg ('menu-demo err: ' + $_.Exception.Message) } })
     $itAuto.add_Click({ try {
-        $itAuto.Checked = -not $itAuto.Checked
-        if (-not (Set-Autostart $itAuto.Checked)) { $itAuto.Checked = -not $itAuto.Checked }
+        $script:ItAuto.Checked = -not $script:ItAuto.Checked
+        if (-not (Set-Autostart $script:ItAuto.Checked)) { $script:ItAuto.Checked = -not $script:ItAuto.Checked }
     } catch { Trace-Msg ('menu-autostart err: ' + $_.Exception.Message) } })
-    $itExit.add_Click({ try { $form.Close() } catch { Trace-Msg ('menu-exit err: ' + $_.Exception.Message) } })
+    $itExit.add_Click({ try { $script:Form.Close() } catch { Trace-Msg ('menu-exit err: ' + $_.Exception.Message) } })
     $itOpacity.add_Click({ try { Show-SettingsDialog } catch { Trace-Msg ('menu-opacity err: ' + $_.Exception.Message) } })
     $itAutoHide.Checked = [bool]$cfg.AutoHide
     $itTop.Checked = [bool]$cfg.TopMost
@@ -1148,12 +1156,12 @@ function Build-Form {
 
     $menu.add_Opening({
         $script:CtxOpen = $true
-        # 设置对话框改过配置后, 菜单勾选状态跟着实际配置走
-        $itAutoHide.Checked = [bool]$script:Cfg.AutoHide
-        $itTop.Checked = [bool]$script:Cfg.TopMost
-        $itBody.Checked = ($script:Cfg.BodyStyle -eq 'text')
-        $itDemo.Checked = $script:DemoOn
-        $itAuto.Checked = Test-Autostart
+        # 设置对话框改过配置后, 菜单勾选状态跟着实际配置走 ($script: 作用域, 见上方说明)
+        $script:ItAutoHide.Checked = [bool]$script:Cfg.AutoHide
+        $script:ItTop.Checked = [bool]$script:Cfg.TopMost
+        $script:ItBody.Checked = ($script:Cfg.BodyStyle -eq 'text')
+        $script:ItDemo.Checked = $script:DemoOn
+        $script:ItAuto.Checked = Test-Autostart
     })
     $menu.add_Closed({ $script:CtxOpen = $false })
     $form.ContextMenuStrip = $menu

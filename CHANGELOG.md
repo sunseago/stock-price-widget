@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.3.3.0
+
+修复 1.3.1 引入、1.3.2 漏掉的回归：打开右键菜单就抛异常（`在此对象上找不到属性"Checked"`），
+菜单打不开、勾选项不生效，看起来像软件卡住。
+
+### 修复
+
+- **右键菜单 `add_Opening` 抛异常**：`Build-Form` 里的 `$menu.add_Opening({ ... $itAutoHide.Checked = ... })`
+  以及 5 个勾选项 / 退出项的 `add_Click` 处理器引用的是 `Build-Form` 的函数局部变量；
+  WinForms 事件代理在 `Build-Form` 返回之后才回调脚本块，PS 5.1 的事件处理器看不到函数局部变量
+  （解析为 `$null`），赋值 `.Checked` 立刻抛「在此对象上找不到属性 Checked」→ THREAD EXCEPTION。
+  现把 `$itAutoHide` / `$itTop` / `$itBody` / `$itDemo` / `$itAuto` 提升到 `$script:` 作用域
+  （`$script:ItAutoHide` 等），处理器里显式用 `$script:` 引用；`$form` 统一写成 `$script:Form`。
+  （`$form` 此前之所以"碰巧"能用，是因为脚本级恰好有同名 `$script:Form` 兜底。）
+
+### 测试
+
+- `tests\Test-Widget.ps1`：71 → **81** 项断言，新增 [12] 右键菜单处理器作用域回归
+  （反射触发 `OnOpening` 断言不抛异常、勾选状态同步、三个勾选项点击翻转）。
+
 ## 1.3.2.0
 
 代码审查发现的 7 处缺陷修复，均为纯代码改动，未触及架构。

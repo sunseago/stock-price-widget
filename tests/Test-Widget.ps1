@@ -215,5 +215,50 @@ try {
     $script:LastGoodSrc = ''
 }
 
+Write-Host '[12] 右键菜单处理器作用域 (v1.3.3 回归: 函数返回后事件处理器仍能访问菜单项)'
+$oldCfg2 = $script:CfgPath
+$tmpCfg2 = Join-Path $renderDir 'config-menu-test.json'
+$script:CfgPath = $tmpCfg2
+try {
+    $script:Cfg.AutoHide = $true
+    $script:Cfg.TopMost = $false
+    $script:Cfg.BodyStyle = 'glass'
+    $script:DemoOn = $false
+    Build-Form
+    Check 'Build-Form 成功' ($null -ne $script:Form) $true
+    $menu = $script:Form.ContextMenuStrip
+    Check '右键菜单项数' $menu.Items.Count 12
+    $miOpen = $menu.GetType().GetMethod('OnOpening', [System.Reflection.BindingFlags]'NonPublic,Instance')
+    Check 'OnOpening 方法存在' ($null -ne $miOpen) $true
+    $ea = New-Object System.ComponentModel.CancelEventArgs
+    try {
+        $miOpen.Invoke($menu, [object[]]@($ea.PSObject.BaseObject)) | Out-Null
+        Check 'OnOpening 不抛异常' $true $true
+    } catch {
+        Check 'OnOpening 不抛异常' $false $true
+    }
+    # 模拟设置对话框改过配置后打开菜单: 勾选状态应同步
+    $script:Cfg.AutoHide = $false; $script:Cfg.TopMost = $true; $script:Cfg.BodyStyle = 'text'
+    $ea2 = New-Object System.ComponentModel.CancelEventArgs
+    $miOpen.Invoke($menu, [object[]]@($ea2.PSObject.BaseObject)) | Out-Null
+    Check 'Opening 同步 AutoHide' $script:ItAutoHide.Checked $false
+    Check 'Opening 同步 TopMost' $script:ItTop.Checked $true
+    Check 'Opening 同步 BodyStyle' $script:ItBody.Checked $true
+    # 点击菜单项: 处理器里不再是 $null, 应能正常翻转
+    $script:ItAutoHide.PerformClick()
+    Check '点击 AutoHide 翻转' $script:Cfg.AutoHide $true
+    $script:ItBody.PerformClick()
+    Check '点击 Body 翻转' $script:Cfg.BodyStyle 'glass'
+    $script:ItTop.PerformClick()
+    Check '点击 Top 翻转' $script:Cfg.TopMost $false
+} finally {
+    $script:CfgPath = $oldCfg2
+    Remove-Item -LiteralPath $tmpCfg2 -Force -ErrorAction SilentlyContinue
+    $script:Cfg.AutoHide = $true
+    $script:Cfg.TopMost = $true
+    $script:Cfg.BodyStyle = 'glass'
+    $script:DemoOn = $false
+}
+
 Write-Host ("结果: {0} 通过 / {1} 失败" -f $script:Pass, $script:Fail)
 if ($script:Fail -gt 0) { exit 1 } else { exit 0 }

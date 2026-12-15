@@ -90,12 +90,12 @@ powershell.exe -Sta -NoProfile -ExecutionPolicy Bypass -File PDD-Widget.ps1 -Dem
 
 | 文件 | 说明 |
 |---|---|
-| `dist\股价悬浮窗.exe` | **分发用的单文件程序**（内嵌下面两个脚本，双击即用）；当前为 1.3.2.0（108032 字节，内嵌的是修复后的脚本） |
+| `dist\股价悬浮窗.exe` | **分发用的单文件程序**（内嵌下面两个脚本，双击即用）；当前为 1.3.3.0（108544 字节，内嵌的是修复后的脚本） |
 | `PDD-Widget.ps1` | 主程序（悬浮窗 + 交互 + 设置 + 节假日表） |
 | `PDD-Fetch.ps1` | 取数进程（腾讯/东财/新浪，三市场 + 北交所；支持 `-Serve` 常驻模式） |
 | `PDD-Widget.vbs` | 静默启动包装（脚本模式下开机自启用，无控制台窗口） |
 | `src\Launcher.cs` | EXE 启动器源码（释放脚本 → 静默启动，并传 `PDDWIDGET_EXE`） |
-| `src\AssemblyInfo.cs` | EXE 版本信息（1.3.2.0） |
+| `src\AssemblyInfo.cs` | EXE 版本信息（1.3.3.0） |
 | `src\app.ico` | EXE 图标（当前只有 64×64 单尺寸） |
 | `tests\Test-Widget.ps1` | 自检脚本：断言 + 离屏渲染（不需要 Pester） |
 | `config\config.json` | 设置记忆（股票/位置/透明度/源/刷新间隔等），首次运行自动生成 |
@@ -115,9 +115,10 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\Test-Widget.ps1
 
 覆盖：A股交易所推断（含 920/沪B）、市场识别、区域无关数字格式（在 de-DE 文化下验证）、
 节假日表跨年检测、市场前缀剥离（`USB`/`SHW`/`USA`/`BJS` 不被误剥，`usPDD`/`hk0700` 正常剥离）、
-标的匹配与启动缓存全等判定、`Load-Cfg` 白名单与粘性源持久化，
+标的匹配与启动缓存全等判定、`Load-Cfg` 白名单与粘性源持久化、右键菜单处理器作用域
+（真实 `Build-Form` 触发 `OnOpening` 与勾选项点击不抛异常、状态同步），
 以及 5 张离屏渲染 PNG（`%TEMP%\spw-render\`，含 100%/150% 缩放、
-长名称、失败态、北交所告警），用于人工核对排版。当前 71 项断言全通过。
+长名称、失败态、北交所告警），用于人工核对排版。当前 81 项断言全通过。
 
 ## 常见问题
 
@@ -148,7 +149,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\Test-Widget.ps1
 
 - 5% 半透明状态下仍然吃鼠标事件（**无点击穿透**），悬停会挡住底下窗口的操作
 - 图标只有 64×64 单尺寸，任务栏/高分屏下可能偏糊
-- 无 CI、无自动构建产物发布（`dist\` 内重复的旧副本已删除，`股价悬浮窗.exe` 为 1.3.2.0 手工构建）
+- 无 CI、无自动构建产物发布（`dist\` 内重复的旧副本已删除，`股价悬浮窗.exe` 为 1.3.3.0 手工构建）
 - 改完脚本后 `dist\` 里的 EXE 不会自动跟着变，必须按上文「重新打包」命令重新编译再提交
 
 ## 免责声明
