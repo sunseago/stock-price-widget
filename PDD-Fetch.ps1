@@ -64,7 +64,9 @@ function Invoke-HttpBytes {
         return $resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
     } catch {
         $msg = $_.Exception.Message
-        if ($msg -match 'cancel') { throw "timeout after ${TimeoutMs}ms" }
+        $inner = ''
+        try { if ($_.Exception.InnerException) { $inner = [string]$_.Exception.InnerException.Message } } catch {}
+        if (($msg + ' ' + $inner) -match 'cancel|取消|timeout|timed out') { throw "timeout after ${TimeoutMs}ms" }
         throw $msg
     } finally {
         $cts.Dispose()
@@ -182,7 +184,8 @@ function Get-Quote-Eastmoney {
             if ($j.rc -ne 0 -or $null -eq $j.data) { continue }
             $d = $j.data
             # 价格小数位由 f59 给出(A股 2 / 港股 3 / 美股 3), 不再按市场写死除数
-            $dec = 2
+            # f59 缺失时按各市场惯例兜底: 港股/美股 3 位, A股 2 位 (避免美股又回到 ×10 错价)
+            $dec = if ($script:Market.Kind -eq 'ASH') { 2 } else { 3 }
             if ($null -ne $d.f59 -and [string]$d.f59 -ne '') { $dec = [int]$d.f59 }
             $div = [math]::Pow(10, $dec)
             $price = [double]$d.f43 / $div
