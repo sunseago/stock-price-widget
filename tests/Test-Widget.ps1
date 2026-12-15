@@ -53,10 +53,37 @@ try {
     [System.Threading.Thread]::CurrentThread.CurrentCulture = $old
 }
 
-Write-Host '[5] 假期表跨年检测 (内置表只到 2026)'
+Write-Host '[5] 假期表跨年检测 (内置表 2026-2027)'
 Check 'ASH 2026 covered' (Test-HolidayTableFresh 'ASH' 2026) $true
-Check 'ASH 2027 covered?' (Test-HolidayTableFresh 'ASH' 2027) $false
-Check 'HK 2027 covered?' (Test-HolidayTableFresh 'HK' 2027) $false
+Check 'ASH 2027 covered' (Test-HolidayTableFresh 'ASH' 2027) $true
+Check 'HK 2027 covered' (Test-HolidayTableFresh 'HK' 2027) $true
+Check 'ASH 2028 covered?' (Test-HolidayTableFresh 'ASH' 2028) $false
+Check 'HK 2028 covered?' (Test-HolidayTableFresh 'HK' 2028) $false
+Check 'ASH 2027-01-01 holiday' (Test-MarketHoliday 'ASH' (Get-Date '2027-01-01')) $true
+Check 'ASH 2027-02-05 holiday' (Test-MarketHoliday 'ASH' (Get-Date '2027-02-05')) $true
+Check 'ASH 2027-02-15 not holiday' (Test-MarketHoliday 'ASH' (Get-Date '2027-02-15')) $false
+Check 'HK 2027-02-08 holiday' (Test-MarketHoliday 'HK' (Get-Date '2027-02-08')) $true
+Check 'HK 2027-10-08 holiday' (Test-MarketHoliday 'HK' (Get-Date '2027-10-08')) $true
+Check 'US 2027-03-26 Good Friday' (Test-MarketHoliday 'US' (Get-Date '2027-03-26')) $true
+Check 'US early close 2026-11-27' (Get-EarlyClose 'US' (Get-Date '2026-11-27')) 780
+Check 'US early close 2026-12-24' (Get-EarlyClose 'US' (Get-Date '2026-12-24')) 780
+Check 'US early close 2027-11-26' (Get-EarlyClose 'US' (Get-Date '2027-11-26')) 780
+Check 'US normal day no early close' (Get-EarlyClose 'US' (Get-Date '2026-12-15')) 0
+Check 'HK half-day 2026-12-24' (Get-EarlyClose 'HK' (Get-Date '2026-12-24')) 720
+Check 'HK half-day 2027-02-05' (Get-EarlyClose 'HK' (Get-Date '2027-02-05')) 720
+Check 'HK normal day no early close' (Get-EarlyClose 'HK' (Get-Date '2026-12-15')) 0
+$script:Ticker = 'PDD'
+Check 'quote match PDD' (Test-QuoteMatchesTicker ([pscustomobject]@{ Code = 'PDD' })) $true
+Check 'quote mismatch BABA' (Test-QuoteMatchesTicker ([pscustomobject]@{ Code = 'BABA' })) $false
+$script:Ticker = '920047'
+Check 'quote match bj 920047' (Test-QuoteMatchesTicker ([pscustomobject]@{ Code = '920047' })) $true
+Check 'ticker key hk00700' (Get-TickerKey 'hk00700') '00700'
+Check 'ticker key 700 -> 00700' (Get-TickerKey '700') '00700'
+$script:Cfg.Ticker = '920047'
+Check 'quote page bj' (Get-QuotePageUrl) 'https://quote.eastmoney.com/bj/920047.html'
+$script:Cfg.Ticker = '600519'
+Check 'quote page sh' (Get-QuotePageUrl) 'https://quote.eastmoney.com/sh600519.html'
+$script:Ticker = 'PDD'
 
 Write-Host '[6] 成交额/涨跌方向'
 $q = [pscustomobject]@{
