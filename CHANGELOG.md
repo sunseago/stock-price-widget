@@ -1,5 +1,43 @@
 # Changelog
 
+## 1.3.2.0
+
+代码审查发现的 7 处缺陷修复，均为纯代码改动，未触及架构。
+
+### 修复：显示/跳转到错误的股票（P0）
+
+- **市场前缀剥离过于贪婪**：`Get-QuotePageUrl` / `Get-TickerKey` / `Load-LastQuote` 原先无条件剥 `^(SH|SZ|BJ|HK|US)`，
+  导致真实美股代码被当成「前缀 + 1 个字母」：`USB`→`B`、`SHW`→`W`、`USA`→`A`、`BJS`→`S`，
+  **双击打开的是另一只股票的行情页**。
+  新增 `Split-MarketPrefix`：只有「前缀 + 明确形态」才认定是前缀——
+  `sh/sz/bj` + 6 位数字、`hk` + 4-5 位数字照常剥离；字母类要求剩余部分 ≥3 字符才剥。
+  `usPDD` / `usAAPL` / `sh600519` / `hk0700` 行为不变。
+  已知代价：5 位及以上且以 SH/SZ/BJ/HK/US 开头的美股代码仍会被误剥（极罕见）。
+
+### 修复：启动缓存串台（P1）
+
+- `Load-LastQuote` 原用双向 `StartsWith` 判断是否同一标的，`PD`（PagerDuty）会命中 `PDD` 的缓存，
+  开机瞬间显示错价格。改为经 `Get-TickerKey` 归一化后**全等比较**，并补空值保护。
+
+### 健壮性 / 一致性
+
+- `Load-Cfg` 补 `Ticker` 白名单（首字符须为字母或数字，总长 1-12，只含字母数字与 `.-`）。
+  原先 config.json 的 Ticker 是原样照搬的，只有 `Start-Fetch` 做了白名单，
+  手改坏的配置能拼出畸形 URL 交给 `Start-Process`。
+- 启动清理 glob 由 `fetch-*.json` 改为 `fetch-*.json*`：取数脚本用 `.tmp` 原子写，
+  崩溃留下的 `fetch-*.json.tmp` 原先清不掉，会持续累积。
+- `Trace-Msg` 加日志封顶：超过 512KB 轮转到 `trace.log.1`，不再无限增长。
+  Trace-Msg 只在启动诊断与异常路径调用，不在每帧热路径上。
+- `$script:LastGoodSrc` 正式声明（原先靠隐式 `$null` 兜底），并写入 `config.json` 持久化：
+  重启后仍把上次成功的源排最前。`Load-Cfg` 只认已知源，防止被改坏。
+- `.gitignore` 与实际状态对齐：`dist\股价悬浮窗.exe` 已被 git 跟踪，原 `dist/*.exe` 规则形同虚设。
+  现改为注释说明，并保留「改走 GitHub Releases」的切换步骤。
+
+### 测试
+
+- `tests\Test-Widget.ps1`：46 → **71** 项断言，新增 [8] 前缀剥离、[9] 标的匹配、
+  [10] 启动缓存全等、[11] Load-Cfg 白名单与粘性源持久化。全部通过。
+
 ## 1.3.1.0
 
 修复 1.3.0.0 的回归、跨年假期表缺失，以及若干竞态与健壮性问题。

@@ -144,5 +144,76 @@ $script:Quote = $q; $script:Ticker = '600519'; $script:Cfg.Ticker = '600519'
 Check 'render 150%' ((Render-Card 1.5 (Join-Path $renderDir 'e-144-up.png')) -gt 1000) $true
 
 Write-Host ''
+Write-Host '[8] 市场前缀剥离 (P0: 不能吃掉真实美股代码)'
+Check 'USB 不被剥' (Get-TickerKey 'USB') 'USB'
+Check 'SHW 不被剥' (Get-TickerKey 'SHW') 'SHW'
+Check 'USA 不被剥' (Get-TickerKey 'USA') 'USA'
+Check 'BJS 不被剥' (Get-TickerKey 'BJS') 'BJS'
+Check 'USAA 不被剥' (Get-TickerKey 'USAA') 'USAA'
+Check 'usPDD 正常剥' (Get-TickerKey 'usPDD') 'PDD'
+Check 'usAAPL 正常剥' (Get-TickerKey 'usAAPL') 'AAPL'
+Check 'sh600519 正常剥' (Get-TickerKey 'sh600519') '600519'
+Check 'bj920047 正常剥' (Get-TickerKey 'bj920047') '920047'
+Check 'hk00700 正常剥' (Get-TickerKey 'hk00700') '00700'
+Check 'hk0700 正常剥(4位)' (Get-TickerKey 'hk0700') '00700'
+$script:Cfg.Ticker = 'USB'
+Check 'USB 行情页不再串台' (Get-QuotePageUrl) 'https://quote.eastmoney.com/us/USB.html'
+$script:Cfg.Ticker = 'SHW'
+Check 'SHW 行情页不再串台' (Get-QuotePageUrl) 'https://quote.eastmoney.com/us/SHW.html'
+$script:Cfg.Ticker = 'usPDD'
+Check 'usPDD 行情页仍正确' (Get-QuotePageUrl) 'https://quote.eastmoney.com/us/PDD.html'
+$script:Cfg.Ticker = 'PDD'
+
+Write-Host '[9] 标的匹配不再串台 (P1: 全等, 不用 StartsWith)'
+$script:Ticker = 'USB'
+Check 'USB vs USB 匹配' (Test-QuoteMatchesTicker ([pscustomobject]@{ Code = 'USB' })) $true
+$script:Ticker = 'B'
+Check 'B vs USB 不匹配' (Test-QuoteMatchesTicker ([pscustomobject]@{ Code = 'USB' })) $false
+$script:Ticker = 'PD'
+Check 'PD vs PDD 不匹配' (Test-QuoteMatchesTicker ([pscustomobject]@{ Code = 'PDD' })) $false
+$script:Ticker = 'PDD'
+
+Write-Host '[10] 启动缓存命中判定 (Load-LastQuote 改为全等)'
+$oldLast = $script:LastPath
+$tmpLast = Join-Path $renderDir 'lastQuote-test.json'
+$script:LastPath = $tmpLast
+try {
+    $saved = [pscustomobject]@{ Code = 'PDD'; Price = 100.0; Pct = 1.0; SavedAt = (Get-Date).ToString('o') }
+    [System.IO.File]::WriteAllText($tmpLast, ($saved | ConvertTo-Json -Depth 4))
+    $script:Ticker = 'PDD'
+    Check '缓存 PDD -> PDD 命中' ([bool](Load-LastQuote)) $true
+    $script:Ticker = 'PD'
+    Check '缓存 PDD -> PD 不误命中' ([bool](Load-LastQuote)) $false
+    $script:Ticker = 'usPDD'
+    Check '缓存 PDD -> usPDD 命中' ([bool](Load-LastQuote)) $true
+    $script:Ticker = 'USB'
+    Check '缓存 PDD -> USB 不命中' ([bool](Load-LastQuote)) $false
+} finally {
+    $script:LastPath = $oldLast
+    Remove-Item -LiteralPath $tmpLast -Force -ErrorAction SilentlyContinue
+    $script:Ticker = 'PDD'
+}
+
+Write-Host '[11] Load-Cfg 白名单与粘性源持久化'
+$oldCfg = $script:CfgPath
+$tmpCfg = Join-Path $renderDir 'config-test.json'
+$script:CfgPath = $tmpCfg
+try {
+    [System.IO.File]::WriteAllText($tmpCfg, '{"Ticker": "PDD; calc.exe", "LastGoodSrc": "tencent"}')
+    Load-Cfg
+    Check '非法 Ticker 回退 PDD' $script:Cfg.Ticker 'PDD'
+    Check '粘性源从配置恢复' $script:LastGoodSrc 'tencent'
+    [System.IO.File]::WriteAllText($tmpCfg, '{"Ticker": "600519", "LastGoodSrc": "hacked"}')
+    Load-Cfg
+    Check '合法 Ticker 保留' $script:Cfg.Ticker '600519'
+    Check '未知粘性源被丢弃' $script:LastGoodSrc ''
+} finally {
+    $script:CfgPath = $oldCfg
+    Remove-Item -LiteralPath $tmpCfg -Force -ErrorAction SilentlyContinue
+    $script:Cfg.Ticker = 'PDD'
+    $script:Cfg.LastGoodSrc = ''
+    $script:LastGoodSrc = ''
+}
+
 Write-Host ("结果: {0} 通过 / {1} 失败" -f $script:Pass, $script:Fail)
 if ($script:Fail -gt 0) { exit 1 } else { exit 0 }

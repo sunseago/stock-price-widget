@@ -8,8 +8,11 @@ fetch-*.json
 ~$*
 *.tmp
 
-# 分发产物：需要发布时用 Release 上传，不要直接入库二进制
-dist/*.exe
+# 分发产物：dist\股价悬浮窗.exe 是有意入库的（README 的「双击即用」依赖它），
+# 原先这里写着 dist/*.exe，但该文件已被 git 跟踪，规则形同虚设、只会误导。
+# 若改为走 GitHub Releases（不再入库二进制），把下面这行取消注释并执行：
+#   git rm --cached "dist/股价悬浮窗.exe"
+# dist/*.exe
 
 # 系统文件
 Thumbs.db

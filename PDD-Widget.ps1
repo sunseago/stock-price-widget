@@ -75,11 +75,25 @@ function Get-AShareExchange([string]$num) {
     if ($num -match '^(43|83|87|88)') { return 'bj' }
     return 'sz'
 }
+# 市场前缀剥离: 只有"前缀 + 明确形态"才认定是前缀, 否则会把真实美股代码吃掉。
+#   sh/sz/bj + 6 位数字 -> 剥;  hk + 4-5 位数字 -> 剥
+#   字母类(sh/sz/bj/hk/us + 字母): 仅当剩余部分 >= 3 字符时才剥
+# 原先无条件剥 `^(SH|SZ|BJ|HK|US)`, 导致 USB/SHW/USA/BJS 被当成"前缀+1字母",
+# 双击打开的是另一只股票的行情页。usPDD / sh600519 / hk00700 仍照常剥离。
+# 代价: 5 位及以上且以 SH/SZ/BJ/HK/US 开头的美股代码仍会被误剥(极罕见)。
+function Split-MarketPrefix([string]$code) {
+    $k = ([string]$code).Trim().ToUpperInvariant()
+    if ($k -match '^(SH|SZ|BJ)([0-9]{6})$')    { return @{ Prefix = $Matches[1]; Code = $Matches[2] } }
+    if ($k -match '^HK([0-9]{4,5})$')          { return @{ Prefix = 'HK';       Code = $Matches[1] } }
+    if ($k -match '^(SH|SZ|BJ|HK|US)(.{3,})$') { return @{ Prefix = $Matches[1]; Code = $Matches[2] } }
+    return @{ Prefix = ''; Code = $k }
+}
 function Get-QuotePageUrl {
     $raw = ([string]$script:Cfg.Ticker).Trim().ToUpperInvariant()
     if (-not $raw) { $raw = 'PDD' }
     $kind = Get-MarketKind $raw
-    $c = $raw -replace '^(SH|SZ|BJ|HK|US)', ''
+    $c = (Split-MarketPrefix $raw).Code
+    if (-not $c) { $c = $raw }
     if ($kind -eq 'ASH') {
         $ex = Get-AShareExchange $c
         # 北交所页面路径是 /bj/<code>.html (bj920047.html 实测 404)
@@ -111,7 +125,7 @@ function Get-StockPresets {
 function Get-TickerKey([string]$code) {
     # 归一化: 去市场前缀/点, 4位港股补零
     $k = ([string]$code).Trim().ToUpperInvariant()
-    $k = $k -replace '^(SH|SZ|BJ|HK|US)', ''
+    $k = (Split-MarketPrefix $k).Code
     $k = $k -replace '^\.', ''
     if ($k -match '^[0-9]{1,4}$') { $k = $k.PadLeft(5, '0') }
     return $k
@@ -190,6 +204,7 @@ $script:Cfg = @{
     StockName  = '拼多多'
     Sources    = $script:DefaultSources
     SrcMigrated = $false      # 数据源顺序迁移只做一次, 之后尊重用户配置
+    LastGoodSrc = ''          # 上次成功的源(粘性源), 持久化后重启也有效
 }
 $script:Quote = $null
 $script:SourceUsed = ''
@@ -199,6 +214,7 @@ $script:FetchProc = $null
 $script:FetchTmp = ''
 $script:FetchStart = [datetime]::MinValue
 $script:FetchHost = $null        # 常驻取数子进程
+$script:LastGoodSrc = ''         # 上次成功的源(粘性源); 之前未声明, 靠隐式 $null 兜底
 $script:FetchHostIn = $null      # 其 stdin 写入器
 $script:QuoteAt = [datetime]::MinValue
 $script:PaintRev = 0             # 内容版本号: 只有变了才重画
@@ -284,6 +300,19 @@ function Load-Cfg {
             $script:Cfg.RefreshSec = $rs
             try { [void][int]$script:Cfg.X } catch { $script:Cfg.X = -1 }
             try { [void][int]$script:Cfg.Y } catch { $script:Cfg.Y = -1 }
+            # Ticker 白名单: 必须以字母/数字开头, 总长 1-12, 只含字母数字与 . -
+            # 原先 config.json 里的 Ticker 是原样照搬的(只有 Start-Fetch 做了白名单),
+            # 手改坏的配置能拼出畸形 URL 交给 Start-Process, 这里统一拦掉
+            $tk = ''
+            try { $tk = ([string]$script:Cfg.Ticker).Trim().ToUpperInvariant() } catch {}
+            if ($tk -notmatch '^[A-Z0-9][A-Z0-9.\-]{0,11}$') { $tk = 'PDD' }
+            $script:Cfg.Ticker = $tk
+            # 粘性源持久化: 重启后仍把上次成功的源排最前(只认已知源, 防止被改坏)
+            $lg = ''
+            try { $lg = [string]$script:Cfg.LastGoodSrc } catch {}
+            if ($lg -notin @('tencent', 'eastmoney', 'sina')) { $lg = '' }
+            $script:Cfg.LastGoodSrc = $lg
+            $script:LastGoodSrc = $lg
         }
     } catch {}
 }
@@ -291,9 +320,10 @@ function Load-LastQuote {
     try {
         if (Test-Path $script:LastPath) {
             $j = Get-Content $script:LastPath -Raw -Encoding UTF8 | ConvertFrom-Json
-            $cmpA = ([string]$j.Code).ToUpperInvariant() -replace '^(SH|SZ|BJ|HK|US|\.)', ''
-            $cmpB = $script:Ticker -replace '^(SH|SZ|BJ|HK|US)', ''
-            if ($j -and $j.Price -gt 0 -and ($cmpA.StartsWith($cmpB) -or $cmpB.StartsWith($cmpA))) {
+            $cmpA = Get-TickerKey ([string]$j.Code)
+            $cmpB = Get-TickerKey $script:Ticker
+            # 全等比较: 原先双向 StartsWith 会让 PD(PagerDuty) 命中 PDD 的缓存, 开机瞬间显示错价格
+            if ($j -and $j.Price -gt 0 -and $cmpA -and $cmpB -and $cmpA -eq $cmpB) {
                 $j | Add-Member -NotePropertyName Stale -NotePropertyValue $true -Force
                 return $j
             }
@@ -321,7 +351,18 @@ function Save-LastQuote($q) {
 }
 $script:TracePath = Join-Path $script:ConfigDir 'trace.log'
 function Trace-Msg($m) {
-    try { Add-Content -Encoding UTF8 -Path $script:TracePath -Value ("[{0:HH:mm:ss.fff}] {1}" -f (Get-Date), $m) } catch {}
+    try {
+        # 日志封顶: 超过 512KB 就轮转到 trace.log.1, 避免长期运行无限增长。
+        # Trace-Msg 只在启动诊断与异常路径调用, 不在每帧热路径上, Get-Item 开销可忽略。
+        if (Test-Path -LiteralPath $script:TracePath) {
+            if ((Get-Item -LiteralPath $script:TracePath).Length -ge 512KB) {
+                $bak = $script:TracePath + '.1'
+                if (Test-Path -LiteralPath $bak) { Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }
+                Move-Item -LiteralPath $script:TracePath -Destination $bak -Force -ErrorAction SilentlyContinue
+            }
+        }
+        Add-Content -Encoding UTF8 -Path $script:TracePath -Value ("[{0:HH:mm:ss.fff}] {1}" -f (Get-Date), $m)
+    } catch {}
 }
 
 # ---- US session (ET, incl NYSE holidays approx) ----------------------
@@ -703,6 +744,7 @@ function Try-Complete-Fetch {
                 $script:Quote = $q
                 $script:QuoteAt = Get-Date
                 $script:LastGoodSrc = [string]$j.src
+                $script:Cfg.LastGoodSrc = $script:LastGoodSrc   # 落盘由既有的 Save-Cfg(退出/改配置时)负责
                 $sn = [string]$j.src
                 $script:SourceUsed = switch ($sn) { 'eastmoney' { '东财' } 'tencent' { '腾讯' } 'sina' { '新浪' } default { $sn } }
                 $script:FetchErr = ''
@@ -1429,8 +1471,8 @@ function Main {
         Load-Cfg
         Sync-TickerFromCfg
         Update-ThemeColors
-        # 清理上次异常退出遗留的取数临时文件
-        try { Get-ChildItem (Join-Path $script:ConfigDir 'fetch-*.json') -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue } catch {}
+        # 清理上次异常退出遗留的取数临时文件(取数脚本用 .tmp 原子写, 崩溃会留下 fetch-*.json.tmp)
+        try { Get-ChildItem (Join-Path $script:ConfigDir 'fetch-*.json*') -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue } catch {}
         # 迁移: 早期版本默认把东财排在首位(本机常不可达), 改为腾讯优先。
         # 只迁移一次, 之后尊重用户在 config.json 里的源顺序。
         try {
